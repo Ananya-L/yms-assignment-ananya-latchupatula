@@ -1,60 +1,99 @@
 #!/usr/bin/env python3
-"""Predict, for one trading day, which Nifty-50 stocks will move more than 2% from the previous close.
-
-Interface (the evaluator calls exactly this, once per date):
-
-  python predict.py --date YYYYMMDD --historical-info DIR --user-historical-info FILE --out-dir DIR
-
-  --historical-info       folder of <YYYYMMDD>_n50.info.csv files. During evaluation it holds only the
-                          dates up to and including --date (nothing from the future).
-  --user-historical-info  your user_historical_info.csv (rows dated after --date are removed).
-  --out-dir               write <out-dir>/<YYYYMMDD>.predictions.csv with columns name,prediction
-                          (prediction = True if you expect the stock to move more than 2%), one row
-                          for every name in that day's info file.
-
-This file is a WORKING EXAMPLE you are expected to replace with your own model. It predicts a move
-when yesterday's range or the volatility level is high. Any language features / libraries are fine
-as long as this command line works.
-"""
+"""YMS Nifty-50 pre-open move predictor. Model is stored in model_bundle.py."""
+from __future__ import annotations
 import argparse
 import csv
-import math
-import os
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from model_bundle import load_models, H10_FEATURES, H19_FEATURES, THRESHOLD
 
 
-def num(x):
-    try:
-        v = float(x)
-        return v if math.isfinite(v) else None
-    except (TypeError, ValueError):
-        return None
+def build_day_features(raw: pd.DataFrame, date: str) -> pd.DataFrame:
+    """Mirror the date-local feature calculations used during model training."""
+    d = raw.copy()
+    if "date" not in d.columns:
+        d["date"] = date
+    d["date"] = d["date"].astype(str).str.replace(r"\.0$", "", regex=True).str.zfill(8)
+    d["name"] = d["name"].astype(str).str.strip()
+    d = d.loc[d.date == date].copy()
+    if d.empty:
+        raise ValueError(f"No rows for requested date {date}")
+    d = d.sort_values("name").reset_index(drop=True)
+
+    for col in ["pclose", "phi", "plo", "vix", "vix_zscore_smooth"]:
+        if col not in d.columns:
+            d[col] = np.nan
+        d[col] = pd.to_numeric(d[col], errors="coerce")
+
+    pc = d["pclose"].where(d["pclose"].gt(0))
+    hi = d["phi"].where(d["phi"].gt(0))
+    lo = d["plo"].where(d["plo"].gt(0))
+
+    d["prev_up_pct"] = ((hi - pc) / pc).clip(lower=0)
+    d["prev_down_pct"] = ((pc - lo) / pc).clip(lower=0)
+    d["prev_range"] = ((hi - lo) / pc).clip(lower=0)
+    d["prev_max_move_pct"] = d[["prev_up_pct", "prev_down_pct"]].max(axis=1)
+    width = (hi - lo).where((hi - lo).gt(0))
+    d["close_location"] = ((pc - lo) / width).clip(0, 1)
+    d["range_asymmetry"] = (d.prev_up_pct - d.prev_down_pct) / (d.prev_up_pct + d.prev_down_pct + 1e-8)
+    d["up_down_ratio"] = (d.prev_up_pct + 1e-5) / (d.prev_down_pct + 1e-5)
+    d["log_up_down_ratio"] = np.log(d.up_down_ratio.clip(1e-4, 1e4))
+    d["log_range"] = np.log((hi / lo).where((hi > 0) & (lo > 0) & (hi >= lo)))
+    d["parkinson_vol"] = d.log_range / np.sqrt(4 * np.log(2))
+    d["daily_iv"] = d.vix / 100.0 / np.sqrt(252.0)
+    d["iv_to_park"] = d.daily_iv / d.parkinson_vol.replace(0, np.nan)
+
+    # Cross-sectional reference values are computed only from this day's 50 stocks.
+    market_range_median = d.prev_range.median()
+    d["range_ratio_market"] = d.prev_range / (market_range_median if pd.notna(market_range_median) and market_range_median != 0 else np.nan)
+    return d
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--date', required=True)
-    ap.add_argument('--historical-info', required=True)
-    ap.add_argument('--user-historical-info', default=None)
-    ap.add_argument('--out-dir', required=True)
-    a = ap.parse_args()
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--date", required=True, help="Prediction date in YYYYMMDD format")
+    ap.add_argument("--historical-info", required=True, help="Directory of date-level *_n50.info.csv files")
+    ap.add_argument("--user-historical-info", default="", help="Accepted for evaluator compatibility; unused")
+    ap.add_argument("--out-dir", required=True, help="Directory for YYYYMMDD.predictions.csv")
+    args = ap.parse_args()
 
-    with open(os.path.join(a.historical_info, a.date + '_n50.info.csv'), newline='') as f:
-        today = list(csv.DictReader(f))
+    date = str(args.date).strip()
+    if len(date) != 8 or not date.isdigit():
+        raise ValueError(f"Invalid --date {date!r}; expected YYYYMMDD")
+    hist_dir = Path(args.historical_info)
+    info_path = hist_dir / f"{date}_n50.info.csv"
+    if not info_path.exists():
+        candidates = sorted(hist_dir.glob(f"*{date}*_n50.info.csv"))
+        if len(candidates) != 1:
+            raise FileNotFoundError(f"Could not identify exactly one historical-info file for {date} in {hist_dir}")
+        info_path = candidates[0]
 
-    rows = []
-    for r in today:
-        pclose, phi, plo, vix = num(r['pclose']), num(r['phi']), num(r['plo']), num(r['vix'])
-        prev_range = (phi - plo) / pclose if pclose and phi and plo else None   # yesterday's high-low range
-        daily_vol = vix / 100 / math.sqrt(252) if vix else None                 # option-implied daily sd
-        move = bool((prev_range is not None and prev_range > 0.03) or (daily_vol is not None and daily_vol > 0.02))
-        rows.append(dict(name=r['name'], prediction=move))
+    raw = pd.read_csv(info_path, dtype={"date": str, "name": str})
+    if "name" not in raw:
+        raise ValueError(f"Missing name column in {info_path}")
+    day = build_day_features(raw, date)
+    h10_model, h19_model = load_models()
 
-    os.makedirs(a.out_dir, exist_ok=True)
-    with open(os.path.join(a.out_dir, a.date + '.predictions.csv'), 'w', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=['name', 'prediction'])
-        w.writeheader()
-        w.writerows(rows)
+    for col in set(H10_FEATURES + H19_FEATURES):
+        if col not in day:
+            day[col] = np.nan
+    p10 = h10_model.predict_proba(day[H10_FEATURES])[:, 1]
+    p19 = h19_model.predict_proba(day[H19_FEATURES])[:, 1]
+    probability = 0.5 * p10 + 0.5 * p19
+    prediction = probability >= THRESHOLD
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{date}.predictions.csv"
+    with out_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["name", "prediction"])
+        for name, pred in zip(day["name"].tolist(), prediction.tolist()):
+            writer.writerow([name, "True" if pred else "False"])
+    print(f"{date}: rows={len(day)} predicted_moves={int(prediction.sum())} threshold={THRESHOLD:.6f} -> {out_path}")
+    return 0
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    raise SystemExit(main())
